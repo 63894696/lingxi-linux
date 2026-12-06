@@ -10,6 +10,7 @@ set -euo pipefail
 
 VERSION="${VERSION:-0.3.6}"
 # 0.3.6: 九键 T9 长音节优先展开（修 caidan→菜单）；Apache-2.0 + SenseVoice
+ALLOW_STALE=0
 ADDON=""
 ENGINE=""
 DB=""
@@ -26,6 +27,7 @@ while [[ $# -gt 0 ]]; do
     --voice-model) VOICE_MODEL="$2"; shift 2 ;;
     --out) OUT="$2"; shift 2 ;;
     --version) VERSION="$2"; shift 2 ;;
+    --allow-stale-engine) ALLOW_STALE=1; shift ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -37,6 +39,24 @@ OUT="${OUT:-dist/fcitx5-prisir_${VERSION}_amd64.deb}"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 HELPERS="${HELPERS:-$ROOT/helpers}"
+
+# 防漂移守卫（2026-12-06）：引擎 .so 若比引擎源码旧，直接拒绝打包。
+# 背景：0.3.8 的包是 11-26 04:38 打的，而"整句作首选候选"05:56 才进仓 ——
+# 结果线上 Linux 用户拿到的是没有整句的引擎，长输入只能出首音节单字。
+# 同样的坑 Android 也踩过（.so 停在 11-26 05:49）。打包时挡住，比事后排查便宜。
+# 确需打旧引擎（如复现历史版本）时加 --allow-stale-engine。
+if [[ "$ALLOW_STALE" != "1" ]]; then
+  NEWER="$(find "$ROOT/prisir_ime/src" -type f -newer "$ENGINE" -print -quit 2>/dev/null || true)"
+  if [[ -n "$NEWER" ]]; then
+    echo "[pack] 拒绝打包：引擎比源码旧" >&2
+    echo "[pack]   engine : $ENGINE" >&2
+    echo "[pack]   更新的 : $NEWER" >&2
+    echo "[pack] 先重新编译： (cd prisir_ime && cargo build --release)" >&2
+    echo "[pack] 或确认要打旧引擎： --allow-stale-engine" >&2
+    exit 3
+  fi
+fi
+
 # SenseVoice：必须进包，装完即可听写（与 Win 同款目录布局）
 if [[ -z "$VOICE_MODEL" ]]; then
   for cand in \
