@@ -7,7 +7,7 @@ import os
 for _k, _v in (("GTK_IM_MODULE","fcitx"),("QT_IM_MODULE","fcitx"),("XMODIFIERS","@im=fcitx")):
     if not os.environ.get(_k):
         os.environ[_k] = _v
-import json, threading, subprocess
+import json, threading, subprocess, time
 import numpy as np
 import gi
 gi.require_version("Gtk", "3.0")
@@ -39,26 +39,38 @@ def simplify_strokes(strokes, mps=8):
     return out
 
 def strokes_to_sequence(strokes):
-    all_x = [p[0] for s in strokes for p in s]
-    all_y = [p[1] for s in strokes for p in s]
-    min_x, max_x = min(all_x), max(all_x)
-    min_y, max_y = min(all_y), max(all_y)
-    w, h = max(max_x - min_x, 1), max(max_y - min_y, 1)
-    scale = max(w, h)
-    cx, cy = (min_x + max_x) / 2.0, (min_y + max_y) / 2.0
-    feats, first = [], True
-    prev_x = prev_y = 0.0
+    """与 ochwpro/dataset.py::strokes_to_sequence 严格一致（2026-12-10 修正）。
+
+    旧实现两处跑偏，导致识别精度远差于训练分布：
+      1) 归一化：旧用“中心点 + max(w,h) 等比缩放”，官方用“bbox 左下角 + x/y 各自 range”；
+      2) pen_down：旧用“每笔首点=0”，官方是“每笔末点=0”（抬笔标记在笔画结尾）。
+    安卓端 HandwritingRecognizer.buildFeatures 已按官方实现，这里对齐同一算法。
+    """
+    all_points = []
+    pen_down = []
     for stroke in strokes:
-        for j, (x, y) in enumerate(stroke):
-            nx = (x - cx) / scale + 0.5
-            ny = (y - cy) / scale + 0.5
-            if first:
-                dx = dy = 0.0; first = False
-            else:
-                dx, dy = nx - prev_x, ny - prev_y
-            feats.append([nx, ny, dx, dy, 1.0 if j > 0 else 0.0])
-            prev_x, prev_y = nx, ny
-    return np.asarray(feats, dtype=np.float32)
+        for x, y in stroke:
+            all_points.append((x, y))
+            pen_down.append(1)
+        if pen_down:
+            pen_down[-1] = 0   # 每笔末点抬笔
+    if not all_points:
+        return np.zeros((1, 5), dtype=np.float32)
+    xs = np.asarray([p[0] for p in all_points], dtype=np.float32)
+    ys = np.asarray([p[1] for p in all_points], dtype=np.float32)
+    min_x, max_x = xs.min(), xs.max()
+    min_y, max_y = ys.min(), ys.max()
+    range_x = max(max_x - min_x, 1.0)
+    range_y = max(max_y - min_y, 1.0)
+    dx = np.diff(xs, prepend=xs[0:1]) / range_x
+    dy = np.diff(ys, prepend=ys[0:1]) / range_y
+    seq = np.column_stack([
+        (xs - min_x) / range_x,
+        (ys - min_y) / range_y,
+        dx, dy,
+        np.asarray(pen_down, dtype=np.float32),
+    ])
+    return seq.astype(np.float32)
 
 class Recognizer:
     def __init__(self):
@@ -116,17 +128,46 @@ def _active_window():
     except Exception:
         return None
 
-def type_to_focus(s, target_win=None):
-    """把 s 上屏到目标窗口:先激活目标窗(若给了),再 xdotool type。
-    手写窗设了 accept_focus=False,焦点本就在目标窗,通常直接 type 即可。"""
+def _win_exists(wid):
+    """目标窗口是否还存在（用户可能已切走/关闭输入框）。"""
+    if not wid:
+        return False
     try:
-        if target_win:
-            subprocess.run(["xdotool", "windowactivate", "--sync", target_win],
-                           capture_output=True, timeout=3)
-        subprocess.run(["xdotool", "type", "--delay", "30", "--", s], check=False)
-        return True
+        r = subprocess.run(["xdotool", "getwindowname", str(wid)],
+                           capture_output=True, text=True, timeout=2)
+        return r.returncode == 0
     except Exception:
         return False
+
+def type_to_focus(s, target_win=None):
+    """把 s 上屏到目标窗口（2026-12-10 修复“偶尔选字不上屏”）。
+
+    原实现两个隐患：
+      1) 只 windowactivate，目标窗若未真正拿到输入焦点，xdotool type 就打进了别的窗口；
+      2) type 未加 --clearmodifiers，残留的 Alt/Shift 会让字打不出来。
+    现在：激活 + 显式 windowfocus 双保险，确认焦点后带 --clearmodifiers 输入。
+    目标窗失效时退回当前焦点窗口（不丢字）。
+    """
+    try:
+        target = target_win if _win_exists(target_win) else None
+        if target:
+            subprocess.run(["xdotool", "windowactivate", "--sync", str(target)],
+                           capture_output=True, timeout=3)
+            # windowactivate 只保证“激活”，不保证拿到键盘焦点；显式再 focus 一次。
+            subprocess.run(["xdotool", "windowfocus", "--sync", str(target)],
+                           capture_output=True, timeout=3)
+            time.sleep(0.05)
+        subprocess.run(["xdotool", "type", "--clearmodifiers", "--delay", "40", "--", s],
+                       check=False)
+        return True
+    except Exception:
+        # 兜底：目标激活失败时仍往当前焦点打，尽量不丢字。
+        try:
+            subprocess.run(["xdotool", "type", "--clearmodifiers", "--delay", "40", "--", s],
+                           check=False)
+            return True
+        except Exception:
+            return False
 
 class HandWin(Gtk.Window):
     def __init__(self):
@@ -186,11 +227,20 @@ class HandWin(Gtk.Window):
         # 记录打开本窗前的前台窗口作为上屏目标(此时本窗还没抢到焦点)。
         GLib.idle_add(self._capture_target)
 
-    def _capture_target(self):
+    def _capture_target(self, _retry=0):
         w = _active_window()
-        # 若当前前台就是本窗(竞态),不覆盖;否则记下目标窗。
-        if w:
+        my = None
+        try:
+            my = str(self.get_window().get_xid()) if self.get_window() else None
+        except Exception:
+            pass
+        # 2026-12-10 修复：若抓到的是手写窗自己（show 后被 WM 激活的竞态），
+        # 上屏就会打进空窗口、表现为“选字没反应”。排除本窗，延时重试。
+        if w and w != my:
             self._target_win = w
+            return False
+        if _retry < 5:
+            GLib.timeout_add(150, lambda: self._capture_target(_retry + 1))
         return False
 
     def _load_bg(self):
@@ -260,11 +310,16 @@ class HandWin(Gtk.Window):
         if i < len(self.candidates):
             ch = self.candidates[i][0]
             self._commit(ch)
+        else:
+            # 候选还没识别出来就点了：给明确提示，别让用户以为“坏了”。
+            self.status.set_text("正在识别，请稍候再选")
 
     def _commit(self, ch):
         # 上屏到目标窗口,窗口保持开着 + 自动清板,可连续书写(对齐 Win 端)。
         tw = self._target_win
         self.status.set_text("已上屏: " + ch)
+        # 先把候选锁存一份再清板：on_clear 会清空 self.candidates，
+        # 而异步上屏只依赖 ch 本身，不受影响；此处显式传值避免竞态。
         self.on_clear(None)
         # 异步上屏,避免阻塞 UI;窗口不动。
         threading.Thread(target=type_to_focus, args=(ch, tw), daemon=True).start()

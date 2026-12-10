@@ -17,6 +17,7 @@ DB=""
 OUT=""
 HELPERS=""
 VOICE_MODEL=""
+HAND_MODEL=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -25,6 +26,7 @@ while [[ $# -gt 0 ]]; do
     --db) DB="$2"; shift 2 ;;
     --helpers) HELPERS="$2"; shift 2 ;;
     --voice-model) VOICE_MODEL="$2"; shift 2 ;;
+    --hand-model) HAND_MODEL="$2"; shift 2 ;;
     --out) OUT="$2"; shift 2 ;;
     --version) VERSION="$2"; shift 2 ;;
     --allow-stale-engine) ALLOW_STALE=1; shift ;;
@@ -98,8 +100,8 @@ elif [[ -f "$ROOT/packaging/LICENSE.txt" ]]; then
   install -m 0644 "$ROOT/packaging/LICENSE.txt" "$STAGE/usr/lib/fcitx5/prisir/LICENSE.txt"
 fi
 
-# helpers：词库/造词/符号/语音/关于/开放API。不打包手写/AI。
-for h in prisir_dict prisir_dict.py prisir_quick_add prisir_symbols prisir_about prisir_voice prisir_openapi prisir_openapi_ui; do
+# helpers：词库/造词/符号/手写/语音/关于/开放API。不做 AI 助手。
+for h in prisir_dict prisir_dict.py prisir_quick_add prisir_symbols prisir_handwriting prisir_about prisir_voice prisir_openapi prisir_openapi_ui; do
   if [[ -f "$HELPERS/$h" ]]; then
     install -m 0755 "$HELPERS/$h" "$STAGE/usr/lib/fcitx5/prisir/$h"
   fi
@@ -112,6 +114,28 @@ if [[ -f "$VOICE_MODEL/config.yaml" ]]; then
   install -m 0644 "$VOICE_MODEL/config.yaml" "$STAGE/usr/lib/fcitx5/prisir/voice/sensevoice-small/config.yaml"
 fi
 echo "[pack] voice-model=$(du -h "$VOICE_MODEL/model.onnx" | cut -f1) from $VOICE_MODEL"
+
+# 手写模型（2026-12-10 启用）：ochwpro int8 + 字表。
+if [[ -z "$HAND_MODEL" ]]; then
+  for cand in \
+    "$ROOT/assets/hand" \
+    "$ROOT/hand" \
+    /usr/lib/fcitx5/prisir/hand
+  do
+    if [[ -f "$cand/ochwpro.onnx" && -f "$cand/char_index.json" ]]; then
+      HAND_MODEL="$cand"
+      break
+    fi
+  done
+fi
+if [[ -n "$HAND_MODEL" && -f "$HAND_MODEL/ochwpro.onnx" && -f "$HAND_MODEL/char_index.json" ]]; then
+  mkdir -p "$STAGE/usr/lib/fcitx5/prisir/hand"
+  install -m 0644 "$HAND_MODEL/ochwpro.onnx" "$STAGE/usr/lib/fcitx5/prisir/hand/ochwpro.onnx"
+  install -m 0644 "$HAND_MODEL/char_index.json" "$STAGE/usr/lib/fcitx5/prisir/hand/char_index.json"
+  echo "[pack] hand-model=$(du -h "$HAND_MODEL/ochwpro.onnx" | cut -f1) from $HAND_MODEL"
+else
+  echo "[pack] 警告：未找到手写模型，deb 将不含手写（用 --hand-model 指定）" >&2
+fi
 
 # 自启：xdg autostart + user systemd 单元模板
 mkdir -p \
@@ -139,13 +163,14 @@ Section: utils
 Priority: optional
 Architecture: amd64
 Depends: fcitx5-modules, libfcitx5core7 | libfcitx5core2 | libfcitx5core1, libc6, python3, python3-gi, gir1.2-gtk-3.0
-Recommends: python3-numpy, python3-onnxruntime, python3-sounddevice, xdotool
+Recommends: python3-gi-cairo, python3-numpy, python3-onnxruntime, python3-sounddevice, xdotool
 Maintainer: BabelSpan <dev@babelspan.com>
 Installed-Size: ${SIZE_KB}
 Description: Lingxi Pinyin (fcitx5) — full offline package
- Core IME + full lexicon + SenseVoice model + Open API.
- Install once; voice dictation works without a second download.
- No handwriting (Win Ink vs ONNX) or AI assistant tray.
+ Core IME + full lexicon + SenseVoice + handwriting + Open API.
+ Install once; voice dictation and handwriting work without a second download.
+ Handwriting uses ochwpro onnxruntime model; needs python3-gi-cairo/numpy/onnxruntime.
+ No AI assistant tray.
 EOF
 cat > "$STAGE/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
