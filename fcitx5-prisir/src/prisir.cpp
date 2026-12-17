@@ -253,8 +253,11 @@ public:
             }
         }
         // 空格/回车:首选上屏(空格)或原样上屏(回车)
+        // 2026-12-17 修复:把拼音字母原样上屏(回车/英文判定/Shift英文)后 buffer 为空、候选表已清空,
+        // 此时 selectIndex 会走"无候选"分支误返回 true,把空格吞掉导致此后打不出空格。
+        // 与数字键分支一致,必须加 buffer 非空保护:缓冲为空时放行空格给应用。
         if (key.check(FcitxKey_space)) {
-            if (selectIndex(ic, st, 0)) keyEvent.filterAndAccept();
+            if (!st->buffer.empty() && selectIndex(ic, st, 0)) keyEvent.filterAndAccept();
             return;
         }
         if (key.check(FcitxKey_Return)) {
@@ -354,8 +357,10 @@ private:
     bool selectIndex(fcitx::InputContext *ic, PrisirState *st, int idx) {
         auto cl = ic->inputPanel().candidateList();
         if (!cl || cl->size() == 0) {
-            if (!st->buffer.empty()) { ic->commitString(engine_.toScript(st->buffer)); resetBuffer(ic, st); }
-            return true;
+            // 2026-12-17:无候选且缓冲为空时不该报告"已处理"——否则空格会被吞。
+            // 有缓冲仍把原始拼音上屏并报告已处理(原有行为,不回归)。
+            if (!st->buffer.empty()) { ic->commitString(engine_.toScript(st->buffer)); resetBuffer(ic, st); return true; }
+            return false;
         }
         // CommonCandidateList::candidate(idx) 的 idx 是「当前页内索引」:
         // 它内部自己会做 globalIndex = idx + currentPage()*pageSize,
