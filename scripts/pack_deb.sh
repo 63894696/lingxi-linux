@@ -193,13 +193,27 @@ _install_user_units() {
     runuser -u "$u" -- env XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user enable prisir-voice.service 2>/dev/null || true
   fi
 }
+_reload_user_fcitx() {
+  u="$1"
+  uid=$(id -u "$u" 2>/dev/null) || return 0
+  [ -d "/run/user/$uid" ] || return 0
+  # 绝不能以 root 直接调 fcitx5-remote：root 的 dbus 会话会 D-Bus 激活一个
+  # 独立 root fcitx5，桌面用户看到的还是老 addon，表现为"装了却没生效"。
+  if command -v fcitx5-remote >/dev/null 2>&1; then
+    runuser -u "$u" -- env XDG_RUNTIME_DIR="/run/user/$uid" \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+      fcitx5-remote --check >/dev/null 2>&1 && \
+    runuser -u "$u" -- env XDG_RUNTIME_DIR="/run/user/$uid" \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+      fcitx5-remote -r >/dev/null 2>&1 || true
+  fi
+}
 for cand in debianuser "${SUDO_USER:-}" ; do
   [ -n "$cand" ] || continue
-  id "$cand" >/dev/null 2>&1 && _install_user_units "$cand"
+  id "$cand" >/dev/null 2>&1 || continue
+  _install_user_units "$cand"
+  _reload_user_fcitx "$cand"
 done
-if command -v fcitx5-remote >/dev/null 2>&1; then
-  fcitx5-remote -r || true
-fi
 EOF
 chmod 0755 "$STAGE/DEBIAN/postinst"
 
