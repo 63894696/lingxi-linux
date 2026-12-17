@@ -16,7 +16,7 @@ WEBSITE_URL = "https://www.babelspan.com/"
 FORUM_URL = "https://bbs.babelspan.com/forum.html#board=browser/ime&hint=prisirai"
 
 ABOUT_BODY = (
-    "灵犀拼音输入法（Linux / fcitx5）v0.4.0 由 BabelSpan · Prisir（湃睿思）提供。\n\n"
+    "灵犀拼音输入法（Linux / fcitx5）v0.4.1 由 BabelSpan · Prisir（湃睿思）提供。\n\n"
     "产品定位：面向个人与专业场景的本地中文输入工具。核心能力包括拼音/混拼候选、"
     "整句解码、简繁输出、本地词库与用户词典管理。\n\n"
     "手写输入：内置离线手写识别（ochwpro 模型），状态区「手写输入」打开浮窗即可书写，"
