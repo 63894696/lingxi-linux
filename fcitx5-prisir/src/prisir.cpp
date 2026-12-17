@@ -357,15 +357,14 @@ private:
             if (!st->buffer.empty()) { ic->commitString(engine_.toScript(st->buffer)); resetBuffer(ic, st); }
             return true;
         }
-        // 每页候选数:我们 update() 里建的是 CommonCandidateList,默认页大小 5。
-        // 基类 CandidateList 无 pageSize(),用固定页大小 + toPageable()->currentPage() 算全局索引。
-        const int pageSize = 5;
-        int page = 0;
-        if (auto *pageable = cl->toPageable()) page = pageable->currentPage();
-        if (page < 0) page = 0;
-        int global = page * pageSize + idx;
-        if (global < 0 || global >= cl->size()) return false;
-        const auto &cw = cl->candidate(global);
+        // CommonCandidateList::candidate(idx) 的 idx 是「当前页内索引」:
+        // 它内部自己会做 globalIndex = idx + currentPage()*pageSize,
+        // 且 cl->size() 也是当前页候选数。因此这里必须直接传页内 idx,
+        // 绝不能再手动乘 pageSize 算 global —— 否则翻到第 2 页后
+        // global >= 当前页 size(),数字键/空格会被判失败而直接上屏成数字。
+        // (2026-12-17 修复:翻页后数字键选字失效)
+        if (idx < 0 || idx >= cl->size()) return false;
+        const auto &cw = cl->candidate(idx);
         commitCandidate(ic, cw.text().toString(), st->buffer);
         return true;
     }
