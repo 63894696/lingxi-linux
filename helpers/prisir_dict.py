@@ -16,6 +16,66 @@ Gtk.init_check([])  # import 后立即初始化, 让 gtk-im-module 在首个 IM 
 DB = "/usr/lib/fcitx5/prisir/ciku.db"
 PAGE = 20
 
+def _user_db():
+    """当前用户的 user_word 库（引擎优先 $XDG_DATA_HOME/prisir，默认 ~/.local/share）。"""
+    base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    p = os.path.join(base, "prisir", "ciku.user.db")
+    if os.path.exists(p):
+        return p
+    legacy = "/usr/lib/fcitx5/prisir/ciku.user.db"
+    return legacy if os.path.exists(legacy) else p
+
+def query_rows(term, page=0):
+    """统一搜索：主库 phrase/pinyin + 用户词 user_word（仅第 0 页）。返回 (rows,total,user_hits)。"""
+    if not os.path.exists(DB):
+        raise FileNotFoundError(DB)
+    c = sqlite3.connect("file:%s?mode=ro" % DB, uri=True)
+    try:
+        off = page * PAGE
+        if term:
+            like = "%" + term + "%"
+            base = "FROM phrase WHERE value LIKE ? OR key LIKE ?"
+            q = ("SELECT key,value,weight,'phrase' " + base +
+                 " UNION ALL SELECT key,value,weight,'pinyin' FROM pinyin WHERE value LIKE ? OR key LIKE ?" +
+                 " ORDER BY weight DESC LIMIT ? OFFSET ?")
+            args = [like, like, like, like, PAGE, off]
+            tot = c.execute("SELECT count(*) FROM phrase WHERE value LIKE ? OR key LIKE ?", [like, like]).fetchone()[0]
+            tot += c.execute("SELECT count(*) FROM pinyin WHERE value LIKE ? OR key LIKE ?", [like, like]).fetchone()[0]
+        else:
+            q = ("SELECT key,value,weight,'phrase' FROM phrase"
+                 " UNION ALL SELECT key,value,weight,'pinyin' FROM pinyin"
+                 " ORDER BY weight DESC LIMIT ? OFFSET ?")
+            args = [PAGE, off]
+            tot = c.execute("SELECT count(*) FROM phrase").fetchone()[0]
+            tot += c.execute("SELECT count(*) FROM pinyin").fetchone()[0]
+
+        # 自造词/学习词只在 user_word 表里，主库查询搜不到；按 Win 端规则
+        # 在搜索非空且第 0 页时把用户词前置合并，同码同词去重。
+        user_hits = []
+        udb = _user_db()
+        if term and page == 0 and os.path.exists(udb):
+            try:
+                uc = sqlite3.connect("file:%s?mode=ro" % udb, uri=True)
+                uq = ("SELECT key,value,weight,'user' FROM user_word "
+                      "WHERE alias=0 AND (key LIKE ? OR value LIKE ?) "
+                      "ORDER BY (value=?) DESC, seq DESC, rowid DESC LIMIT ?")
+                user_hits = uc.execute(uq, [like, like, term, PAGE]).fetchall()
+                uc.close()
+            except Exception:
+                user_hits = []
+        seen = {(r[0], r[1]) for r in user_hits}
+        merged = list(user_hits)
+        for row in c.execute(q, args):
+            k, val = row[0], row[1]
+            if (k, val) in seen:
+                continue
+            seen.add((k, val))
+            merged.append(tuple(row))
+        return merged, tot, user_hits
+    finally:
+        c.close()
+
+
 class DictWin(Gtk.Window):
     def __init__(self):
         Gtk.Window.__init__(self, title="Prisir 灵犀拼音词库管理")
@@ -87,37 +147,13 @@ class DictWin(Gtk.Window):
         if not os.path.exists(DB):
             self.status.set_text("词库文件不存在: " + DB); return
         try:
-            c = self.conn(True)
-            off = self.page * PAGE
-            term = self.term
-            # 合并查询: phrase 与 pinyin 同构 (jp,key,value,weight)
-            if term:
-                like = "%" + term + "%"
-                base = "FROM phrase WHERE value LIKE ? OR key LIKE ?"
-                cnt = "SELECT count(*) " + base
-                q = ("SELECT key,value,weight,'phrase' " + base +
-                     " UNION ALL SELECT key,value,weight,'pinyin' FROM pinyin WHERE value LIKE ? OR key LIKE ?" +
-                     " ORDER BY weight DESC LIMIT ? OFFSET ?")
-                cnt_args = [like, like]
-                args = [like, like, like, like, PAGE, off]
-                # 总数 = phrase 匹配 + pinyin 匹配
-                tot = c.execute("SELECT count(*) FROM phrase WHERE value LIKE ? OR key LIKE ?", [like, like]).fetchone()[0]
-                tot += c.execute("SELECT count(*) FROM pinyin WHERE value LIKE ? OR key LIKE ?", [like, like]).fetchone()[0]
-            else:
-                q = ("SELECT key,value,weight,'phrase' FROM phrase"
-                     " UNION ALL SELECT key,value,weight,'pinyin' FROM pinyin"
-                     " ORDER BY weight DESC LIMIT ? OFFSET ?")
-                args = [PAGE, off]
-                tot = c.execute("SELECT count(*) FROM phrase").fetchone()[0]
-                tot += c.execute("SELECT count(*) FROM pinyin").fetchone()[0]
-            for row in c.execute(q, args):
-                k, val, wt, src = row
-                self.rows.append((k, val, wt, src))
+            merged, self.total, user_hits = query_rows(self.term, self.page)
+            self.rows = merged
+            for k, val, wt, src in merged:
                 self.store.append([str(k), str(val), str(wt), str(src)])
-            c.close()
-            self.total = tot
             maxp = max(0, (self.total - 1) // PAGE)
-            label = ("「%s」 共 %d 条 · 第 %d/%d 页" % (self.term, self.total, self.page + 1, maxp + 1)) if self.term else \
+            label = ("「%s」 共 %d 条 · 用户词 %d · 第 %d/%d 页"
+                     % (self.term, self.total, len(user_hits), self.page + 1, maxp + 1)) if self.term else \
                     ("全库共 %d 条 · 第 %d/%d 页" % (self.total, self.page + 1, maxp + 1))
             if not self.rows:
                 label = "词库为空" if not self.term else "无匹配结果 — 换个拼音/词再搜"
@@ -195,6 +231,13 @@ class DictWin(Gtk.Window):
             for t in ("phrase", "pinyin", "wubi86"):
                 n += c.execute("DELETE FROM %s WHERE key=? AND value=?" % t, (key, val)).rowcount
             c.commit(); c.close()
+            # 用户词行同时从 user_word 删除，否则界面删了下次搜索又冒出来
+            if src == "user":
+                udb = _user_db()
+                if os.path.exists(udb):
+                    uc = sqlite3.connect(udb)
+                    n += uc.execute("DELETE FROM user_word WHERE key=? AND value=?", (key, val)).rowcount
+                    uc.commit(); uc.close()
             # 删空本页且非第0页则回退
             if self.page > 0 and len(self.rows) <= 1: self.page -= 1
             self.status.set_text("已删除: %s (%s), %d 行" % (val, key, n))
@@ -202,6 +245,7 @@ class DictWin(Gtk.Window):
         except Exception:
             self.status.set_text("删除出错: " + traceback.format_exc().splitlines()[-1])
 
-win = DictWin()
-win.show_all()
-Gtk.main()
+if __name__ == "__main__":
+    win = DictWin()
+    win.show_all()
+    Gtk.main()
