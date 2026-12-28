@@ -25,6 +25,19 @@ def _user_db():
     legacy = "/usr/lib/fcitx5/prisir/ciku.user.db"
     return legacy if os.path.exists(legacy) else p
 
+def delete_user_word(value):
+    """从用户词库按词删除全部编码行（含简拼别名），对齐 Win 端 user_dict_remove_value。"""
+    udb = _user_db()
+    if not os.path.exists(udb):
+        return 0
+    uc = sqlite3.connect(udb)
+    try:
+        n = uc.execute("DELETE FROM user_word WHERE value=?", (value,)).rowcount
+        uc.commit()
+        return n
+    finally:
+        uc.close()
+
 def query_rows(term, page=0):
     """统一搜索：主库 phrase/pinyin + 用户词 user_word（仅第 0 页）。返回 (rows,total,user_hits)。"""
     if not os.path.exists(DB):
@@ -218,11 +231,28 @@ class DictWin(Gtk.Window):
             self.status.set_text("先选中一行"); return
         key, val = m[it][0], m[it][1]
         src = m[it][3]
+        if src == "user":
+            # 用户词行只删用户词库（按词删全部编码行），不碰 root 所有的只读主库。
+            dlg = Gtk.MessageDialog(parent=self, flags=Gtk.DialogFlags.MODAL,
+                                    message_type=Gtk.MessageType.QUESTION,
+                                    buttons=Gtk.ButtonsType.OK_CANCEL,
+                                    text="删除学习词")
+            dlg.format_secondary_text("从用户词库删除「%s」(%s)?\n\n该词是学习/手造记录，删除后不再优先出现在候选里。" % (val, key))
+            r = dlg.run(); dlg.destroy()
+            if r != Gtk.ResponseType.OK: return
+            try:
+                n = delete_user_word(val)
+                if self.page > 0 and len(self.rows) <= 1: self.page -= 1
+                self.status.set_text("已删除: %s (%s), %d 行" % (val, key, n))
+                self.load()
+            except Exception:
+                self.status.set_text("删除出错: " + traceback.format_exc().splitlines()[-1])
+            return
         dlg = Gtk.MessageDialog(parent=self, flags=Gtk.DialogFlags.MODAL,
                                 message_type=Gtk.MessageType.WARNING,
                                 buttons=Gtk.ButtonsType.OK_CANCEL,
                                 text="删除主库词条")
-        dlg.format_secondary_text("确定从 %s 删除「%s」(%s)?此操作直接改主库文件。" % (src, val, key))
+        dlg.format_secondary_text("确定从主库删除「%s」(%s)?此操作直接改主库文件。" % (val, key))
         r = dlg.run(); dlg.destroy()
         if r != Gtk.ResponseType.OK: return
         try:
@@ -231,19 +261,15 @@ class DictWin(Gtk.Window):
             for t in ("phrase", "pinyin", "wubi86"):
                 n += c.execute("DELETE FROM %s WHERE key=? AND value=?" % t, (key, val)).rowcount
             c.commit(); c.close()
-            # 用户词行同时从 user_word 删除，否则界面删了下次搜索又冒出来
-            if src == "user":
-                udb = _user_db()
-                if os.path.exists(udb):
-                    uc = sqlite3.connect(udb)
-                    n += uc.execute("DELETE FROM user_word WHERE key=? AND value=?", (key, val)).rowcount
-                    uc.commit(); uc.close()
             # 删空本页且非第0页则回退
             if self.page > 0 and len(self.rows) <= 1: self.page -= 1
             self.status.set_text("已删除: %s (%s), %d 行" % (val, key, n))
             self.load()
-        except Exception:
-            self.status.set_text("删除出错: " + traceback.format_exc().splitlines()[-1])
+        except Exception as e:
+            if "readonly" in str(e).lower():
+                self.status.set_text("删除主库失败: 系统主词库只读，需管理员权限修改: " + DB)
+            else:
+                self.status.set_text("删除出错: " + traceback.format_exc().splitlines()[-1])
 
 if __name__ == "__main__":
     win = DictWin()
